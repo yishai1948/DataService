@@ -22,21 +22,28 @@ end
 local Packages = script.Parent.Parent
 local Signal = require(Packages.Signal)
 local Networker = require(Packages.Networker)
-local ProfileService = if RunService:IsServer() then require(Packages.ProfileService) else nil :: any
+local ProfileStore = if RunService:IsServer() then require(Packages.ProfileStore) else nil :: any
 local Data = require(script.Parent.Data)
+local Scheduler = require(script.Parent.Scheduler)
 
 local DATA_PREFIX = "PLAYER_"
 
+local Consts = {
+	BulkFire = true,
+	BulkFireInterval = 1 / 20,
+}
+
 local DataServiceServer = {
-	_profiles = {} :: { [Player]: { Release: ({}) -> () } },
+	_profiles = {} :: { [Player]: { EndSession: ({}) -> () } },
 	_data = {} :: { [Player]: Data.Data },
+	_updates = {} :: { [Player]: Scheduler.Scheduler },
 	options = nil :: DataOptions?,
 	dataFullyLoaded = Signal.new() :: Signal.signal,
 }
 
 function DataServiceServer.init(self: DataServiceServer, dataOptions: DataOptions)
 	self.options = dataOptions
-	self.profileStore = ProfileService.GetProfileStore(dataOptions.profileStoreIndex, dataOptions.template)
+	self.profileStore = ProfileStore.New("PlayerStore", dataOptions.template)
 	self.networker = Networker.server.new("DataService", DataServiceServer, { self.get })
 
 	for _, player in Players:GetPlayers() do
@@ -52,6 +59,22 @@ function DataServiceServer.init(self: DataServiceServer, dataOptions: DataOption
 	Players.PlayerRemoving:Connect(function(player)
 		self:_playerRemoving(player)
 	end)
+
+	task.spawn(function()
+		if Consts.BulkFire then
+			while task.wait(Consts.BulkFireInterval) do
+				for player, scheduler in pairs(self._updates) do
+					local data = scheduler:get()
+					if not data or next(data) == nil then
+						continue
+					end
+
+					self.networker:fire(player, "bulkSet", data)
+					scheduler:clear()
+				end
+			end
+		end
+	end)
 end
 
 function DataServiceServer._playerAdded(self: DataServiceServer, player: Player)
@@ -63,34 +86,42 @@ function DataServiceServer._playerAdded(self: DataServiceServer, player: Player)
 	local index = DATA_PREFIX .. userId
 
 	if self.options.reset and not self.options.viewedUserId and not self.options.useMock then
-		self.profileStore:WipeProfileAsync(index)
-		self.profileStore:LoadProfileAsync(index):Release()
+		self.profileStore:RemoveAsync(index)
 	end
 
 	local profile = if self.options.useMock
-		then self.profileStore.Mock:LoadProfileAsync(index)
-		elseif self.options.viewedUserId or self.options.noSave then self.profileStore:ViewProfileAsync(index)
-		else self.profileStore:LoadProfileAsync(index)
+		then self.profileStore.Mock:StartSessionAsync(`{index}`, {
+			Cancel = function()
+				return player.Parent ~= Players
+			end,
+		})
+		elseif self.options.viewedUserId or self.options.noSave then self.profileStore:GetAsync(`{index}`)
+		else self.profileStore:StartSessionAsync(`{index}`, {
+			Cancel = function()
+				return player.Parent ~= Players
+			end,
+		})
 
 	if not profile then
-		player:Kick()
+		player:Kick(`Profile load fail - Please rejoin`)
 		return
 	end
 
 	profile:AddUserId(player.UserId)
 	profile:Reconcile()
-	profile:ListenToRelease(function()
+	profile.OnSessionEnd:Connect(function()
 		self._profiles[player] = nil
 		player:Kick()
 	end)
 
 	if not player:IsDescendantOf(Players) then
-		profile:Release()
+		profile:EndSession(`Profile session end - Please rejoin`)
 		return
 	end
 
 	self._profiles[player] = profile
 	self._data[player] = Data.new(profile.Data)
+	self._updates[player] = Scheduler.new()
 
 	if self.options.leaderstats ~= nil then
 		self:addLeaderboard(player)
@@ -110,7 +141,7 @@ function DataServiceServer._playerRemoving(self: DataServiceServer, player: Play
 		return
 	end
 
-	profile:Release()
+	profile:EndSession()
 	self._data[player] = nil
 end
 
@@ -167,19 +198,10 @@ function DataServiceServer.update<T>(
 	callback: (T) -> T,
 	dontReplicate: boolean?
 )
-	local playerData = self._data[player]
-	if not playerData then
-		return
-	end
-
-	local oldValue = playerData:_get(path)
+	local oldValue = self:get(player, path)
 	if oldValue then
 		local newValue = callback(oldValue)
-		playerData:_set(path, newValue)
-
-		if not dontReplicate then
-			self.networker:fire(player, "set", path, newValue)
-		end
+		self:set(player, path, newValue, dontReplicate)
 	end
 end
 
@@ -187,19 +209,48 @@ function DataServiceServer.set(
 	self: DataServiceServer,
 	player: Player,
 	path: string,
-	data: { any },
+	data: any,
 	dontReplicate: boolean?
 )
 	local playerData = self:getData(player)
 	if not dontReplicate then
-		self.networker:fire(player, "set", path, data)
+		if Consts.BulkFire then
+			self._updates[player]:add(path, data)
+		else
+			self.networker:fire(player, "set", path, data)
+		end
 	end
 
 	playerData:_set(path, data)
 end
 
+function DataServiceServer.setValues(
+	self: DataServiceServer,
+	player: Player,
+	path: Path,
+	values: { [string]: any },
+	dontReplicate: boolean?
+)
+	local playerData = self:getData(player)
+	if not dontReplicate then
+		if Consts.BulkFire then
+			for key, data in pairs(values) do
+				self._updates[player]:add(`{path}.{key}`, data)
+			end
+		else
+			self.networker:fire(player, "setValue", path, values)
+		end
+	end
+
+	playerData:_setValues(path, values)
+end
+
 function DataServiceServer.get(self: DataServiceServer, player: Player, path: string?)
 	local playerData = self:getData(player)
+	if not playerData then
+		warn("no player data!!!")
+		return
+	end
 
 	return playerData:_get(path)
 end

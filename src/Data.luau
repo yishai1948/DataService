@@ -1,7 +1,39 @@
 --!strict
-local Signal = require(script.Parent.Parent.Signal)
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
-local function DeepEqual(t1: any?, t2: any?)
+local Signal = require(ReplicatedStorage.Packages.Signal)
+local Cache = require(script.Parent.Cache)
+
+local function findDataByPath(data, path)
+	for i = 1, #path - 1 do
+		local pathSegment = path[i]
+		if data[pathSegment] == nil then
+			warn(`The Path: {pathSegment} does not exist`)
+			return
+		end
+
+		data = data[pathSegment]
+	end
+
+	return data
+end
+
+local function currectPath(path: string): ({ string }, string)
+	if path == "" then
+		return { "Saved" }, ""
+	end
+
+	local stringPath = path
+	local path = string.split(path, ".")
+
+	if path[1] ~= "Temporary" then
+		table.insert(path, 1, "Saved")
+	end
+
+	return path, stringPath
+end
+
+local function deepEqual(t1: any?, t2: any?)
 	if t1 == t2 then
 		return true
 	end
@@ -9,7 +41,7 @@ local function DeepEqual(t1: any?, t2: any?)
 		return false
 	end
 	for k, v in pairs(t1) do
-		if not DeepEqual(v, t2[k]) then
+		if not deepEqual(v, t2[k]) then
 			return false
 		end
 	end
@@ -45,26 +77,16 @@ local function isList(tbl)
 		return false
 	end
 
-	local count = 0
-	local maxIndex = 0
-
 	for k in pairs(tbl) do
 		if type(k) ~= "number" then
 			return false
-		else
-			if k > maxIndex then
-				maxIndex = k
-			end
-			count += 1
 		end
 	end
 
-	-- Check if keys are contiguous from 1 to maxIndex
-	return maxIndex == count
+	return true
 end
 
 local Data = {}
-
 Data.__index = Data
 
 function Data.new(data): Data
@@ -74,6 +96,7 @@ function Data.new(data): Data
 			Temporary = {},
 		},
 		_Changed = Signal.new(),
+		_Cache = Cache.new(),
 	}
 
 	local Signal = self._Changed
@@ -89,98 +112,80 @@ function Data.new(data): Data
 	return self
 end
 
-function Data._set(self: Data, path: string?, data: any)
+function Data.getDataByPath(self: Data, stringPath: string): (any?, string?)
 	local playerData = self._Data
 	if not playerData then
 		warn("Player Data Is Empty! for some reason...")
-		return
+		return nil, nil
 	end
 
-	local oldData = self:_get(path)
-	if DeepEqual(oldData, data) then
-		return
+	local path = currectPath(stringPath)
+	local index = path[#path]
+
+	local data = self._Cache:get(stringPath)
+	if not data then
+		data = findDataByPath(playerData, path)
+		if not data or not data[index] then
+			return nil, nil
+		end
+
+		self._Cache:cache(stringPath, data)
 	end
 
-	local stringPath
-	if path then
-		stringPath = path
-		local path = string.split(path, ".")
-		if path[1] ~= "Temporary" then
-			table.insert(path, 1, "Saved")
-		else
-			stringPath = "Temporary." .. stringPath
-		end
-
-		local index
-		for i, p in ipairs(path) do
-			if i == #path then
-				index = p
-				break
-			elseif playerData[p] == nil then
-				warn(`The Path: {p} does not exist`)
-				return
-			end
-
-			playerData = playerData[p]
-		end
-
-		if typeof(playerData[index]) == "table" and (#playerData == nil and not next(playerData[index])) then
-			local isList = isList(data)
-
-			if isList then
-				if typeof(data) ~= "table" then
-					table.insert(playerData[index], data)
-				else
-					for _, v in pairs(data) do
-						table.insert(playerData[index], v)
-					end
-				end
-			else
-				if typeof(data) == "table" then
-					for i, v in pairs(data) do
-						playerData[index][i] = v
-					end
-				end
-			end
-		else
-			playerData[index] = data
-		end
-	else
-		playerData = data
-		stringPath = ""
-	end
-
-	self._Changed:Fire(stringPath, data, oldData)
+	return data, index
 end
 
-function Data._get(self: Data, targetPath: string?): any?
+function Data._setValues(self: Data, stringPath: string, values: { [string]: any })
+	local oldData = self:_get(stringPath)
+	local playerData, index = self:getDataByPath(stringPath)
+	if not playerData then
+		return
+	end
+
+	playerData = playerData[index]
+	if stringPath ~= "" then
+		stringPath = `{stringPath}.`
+	end
+
+	for key, value in pairs(values) do
+		if oldData and deepEqual(oldData[key], value) then
+			continue
+		end
+
+		playerData[key] = value
+		self._Changed:Fire(`{stringPath}{key}`, value, oldData and oldData[key] or nil)
+	end
+end
+
+function Data._set(self: Data, path: string, data: any)
+	local oldData = self:_get(path)
+	if deepEqual(oldData, data) then
+		return
+	end
+
+	local playerData, index = self:getDataByPath(path)
+	if not playerData then
+		return
+	end
+
+	playerData[index] = data
+	self._Changed:Fire(path, data, oldData)
+end
+
+function Data._get(self: Data, stringPath: string?): any?
 	local playerData = deepCopy(self._Data)
 	if not playerData then
 		warn("Player Data Is Empty! for some reason...")
 		return
 	end
 
-	local path
-	local index
-	if targetPath then
-		path = string.split(targetPath, ".")
-		if path[1] ~= "Temporary" then
-			table.insert(path, 1, "Saved")
-		end
-	else
+	if not stringPath then
 		return playerData
 	end
 
-	for i, p in ipairs(path) do
-		if i == #path then
-			index = p
-			break
-		elseif playerData[p] == nil then
-			warn(`The Path: {p} does not exist`)
-			return nil
-		end
-
-		playerData = playerData[p]
+	local playerData, index = self:getDataByPath(stringPath)
+	if not playerData then
+		return
 	end
 
 	return playerData[index]
@@ -215,6 +220,7 @@ export type Data = typeof(setmetatable(
 	{} :: {
 		_Data: { [any]: any },
 		_Changed: Signal.signal,
+		_Cache: Cache.Cache,
 
 		Changed: Changed,
 		ListenToChange: (

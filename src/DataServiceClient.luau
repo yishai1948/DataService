@@ -53,11 +53,24 @@ function DataServiceClient.update<T>(self: DataServiceClient, path: string, call
 	end
 end
 
+function DataServiceClient.bulkSet(self: DataServiceClient, bulkData: { { any } })
+	for _, data in pairs(bulkData) do
+		self:set(data[1], data[2])
+	end
+end
+
 function DataServiceClient.set(self: DataServiceClient, path: string, data: { any })
 	self:waitForData()
 
 	local playerData = self._data
 	playerData:_set(path, data)
+end
+
+function DataServiceClient.setValues(self: DataServiceClient, path: string, values: { [string]: any })
+	self:waitForData()
+
+	local playerData = self._data
+	playerData:_setValues(path, values)
 end
 
 function DataServiceClient.get(self: DataServiceClient, path: string)
